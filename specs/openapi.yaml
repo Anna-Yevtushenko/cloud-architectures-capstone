@@ -127,3 +127,65 @@ paths:
           description: Record deleted
         '404':
           description: Record or table not found
+  /shards/register:
+    post:
+      tags: [Shards]
+      summary: Register a shard
+      description: Registers a shard with the coordinator.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shardId, url]
+              properties:
+                shardId:
+                  type: string
+                  example: shard-1
+                url:
+                  type: string
+                  example: http://127.0.0.1:8001
+      responses:
+        '201':
+          description: Shard registered successfully
+        '422':
+          description: Invalid request body
+
+  /shards:
+    get:
+      tags: [Shards]
+      summary: List registered shards
+      responses:
+        '200':
+          description: List of registered shards
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  shards:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        shardId:
+                          type: string
+                        url:
+                          type: string
+
+  /shards/lookup/{key}:
+    get:
+      tags: [Shards]
+      summary: Find the shard responsible for a key
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Shard responsible for the key
+        '404':
+          description: No shard available for the key
