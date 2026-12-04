@@ -6,28 +6,110 @@ services:
     ports:
       - "8000:8000"
 
-  shard-1:
+  shard-1-leader:
     build:
       context: .
       dockerfile: shard/Dockerfile
     environment:
-      SHARD_ID: shard-1
-      SHARD_URL: http://shard-1:8001
+      LOGICAL_SHARD_ID: shard-1
+      REPLICA_ID: shard-1-leader
+      REPLICA_ROLE: leader
+      SHARD_URL: http://shard-1-leader:8001
       COORDINATOR_URL: http://coordinator:8000
-    ports:
-      - "8001:8001"
+      DATA_DIR: /var/lib/shard
+    volumes:
+      - shard-1-leader-data:/var/lib/shard
     depends_on:
       - coordinator
 
-  shard-2:
+  shard-1-follower-1:
     build:
       context: .
       dockerfile: shard/Dockerfile
     environment:
-      SHARD_ID: shard-2
-      SHARD_URL: http://shard-2:8001
+      LOGICAL_SHARD_ID: shard-1
+      REPLICA_ID: shard-1-follower-1
+      REPLICA_ROLE: follower
+      SHARD_URL: http://shard-1-follower-1:8001
       COORDINATOR_URL: http://coordinator:8000
-    ports:
-      - "8002:8001"
+      LEADER_URL: http://shard-1-leader:8001
+      DATA_DIR: /var/lib/shard
+    volumes:
+      - shard-1-follower-1-data:/var/lib/shard
     depends_on:
       - coordinator
+
+  shard-1-follower-2:
+    build:
+      context: .
+      dockerfile: shard/Dockerfile
+    environment:
+      LOGICAL_SHARD_ID: shard-1
+      REPLICA_ID: shard-1-follower-2
+      REPLICA_ROLE: follower
+      SHARD_URL: http://shard-1-follower-2:8001
+      COORDINATOR_URL: http://coordinator:8000
+      LEADER_URL: http://shard-1-leader:8001
+      DATA_DIR: /var/lib/shard
+    volumes:
+      - shard-1-follower-2-data:/var/lib/shard
+    depends_on:
+      - coordinator
+
+  shard-2-leader:
+    build:
+      context: .
+      dockerfile: shard/Dockerfile
+    environment:
+      LOGICAL_SHARD_ID: shard-2
+      REPLICA_ID: shard-2-leader
+      REPLICA_ROLE: leader
+      SHARD_URL: http://shard-2-leader:8001
+      COORDINATOR_URL: http://coordinator:8000
+      DATA_DIR: /var/lib/shard
+    volumes:
+      - shard-2-leader-data:/var/lib/shard
+    depends_on:
+      - coordinator
+
+  shard-2-follower-1:
+    build:
+      context: .
+      dockerfile: shard/Dockerfile
+    environment:
+      LOGICAL_SHARD_ID: shard-2
+      REPLICA_ID: shard-2-follower-1
+      REPLICA_ROLE: follower
+      SHARD_URL: http://shard-2-follower-1:8001
+      COORDINATOR_URL: http://coordinator:8000
+      LEADER_URL: http://shard-2-leader:8001
+      DATA_DIR: /var/lib/shard
+    volumes:
+      - shard-2-follower-1-data:/var/lib/shard
+    depends_on:
+      - coordinator
+
+  shard-2-follower-2:
+    build:
+      context: .
+      dockerfile: shard/Dockerfile
+    environment:
+      LOGICAL_SHARD_ID: shard-2
+      REPLICA_ID: shard-2-follower-2
+      REPLICA_ROLE: follower
+      SHARD_URL: http://shard-2-follower-2:8001
+      COORDINATOR_URL: http://coordinator:8000
+      LEADER_URL: http://shard-2-leader:8001
+      DATA_DIR: /var/lib/shard
+    volumes:
+      - shard-2-follower-2-data:/var/lib/shard
+    depends_on:
+      - coordinator
+
+volumes:
+  shard-1-leader-data:
+  shard-1-follower-1-data:
+  shard-1-follower-2-data:
+  shard-2-leader-data:
+  shard-2-follower-1-data:
+  shard-2-follower-2-data:

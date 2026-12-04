@@ -1,20 +1,40 @@
-# Cloud Architectures Capstone — Milestone 2
+# Cloud Architectures Capstone — Milestone 3
 
 ## Огляд проєкту
 
 Цей проєкт — розподілене key-value сховище в пам’яті, доступне через REST API. Coordinator приймає клієнтські запити, зберігає metadata таблиць і маршрутизує операції над записами до shard-сервісів. Кожен запис належить одному shard’у, обраному за назвою таблиці та ключем запису.
 
-Поточна реалізація Milestone 2 підтримує створення таблиць і операції CREATE, READ, EXISTS та DELETE над записами. Записи й metadata зберігаються в пам’яті процесів; durable storage та автоматична міграція даних відсутні.
+Поточна реалізація підтримує створення таблиць і операції CREATE, READ,
+EXISTS та DELETE над записами. Кожен logical shard має leader і два follower-и;
+leader зберігає журнал подій на disk, а followers відновлюються з останнього
+збереженого offset. Coordinator реалізує строгі кворумні читання `R = 3`.
 
 ## Архітектура
 
-Розгортання Docker Compose містить три сервіси:
+Розгортання Docker Compose містить Coordinator і два replica set-и:
 
 - **Coordinator** (`coordinator`, порт `8000`) надає клієнтський API, приймає реєстрацію shard’ів і маршрутизує запити до записів.
-- **Shard 1** (`shard-1`, host-порт `8001`) зберігає записи, що були до нього маршрутизовані.
-- **Shard 2** (`shard-2`, host-порт `8002`) зберігає записи, що були до нього маршрутизовані.
+- **Replica set `shard-1`**: `shard-1-leader`, `shard-1-follower-1` і
+  `shard-1-follower-2`.
+- **Replica set `shard-2`**: `shard-2-leader`, `shard-2-follower-1` і
+  `shard-2-follower-2`.
 
-Під час запуску кожен shard реєструє свій ID та внутрішній URL у Coordinator, повторюючи спробу кожні три секунди до успішної реєстрації. Coordinator підтримує кільце consistent hashing на SHA-256. Кожен shard має 64 virtual nodes; для операцій над записами routing key має формат `tableName:key`. Той самий пошук використовується для CREATE, READ, EXISTS і DELETE, тому всі операції над певною парою таблиця/ключ спрямовуються до одного shard’а.
+Shard-контейнери доступні лише у внутрішній Docker-мережі; єдиний зовнішній
+API — Coordinator на порту `8000`.
+
+Під час запуску кожна репліка реєструє `logicalShardId`, `replicaId`, роль і
+внутрішній URL у Coordinator, повторюючи спробу кожні три секунди до успішної
+реєстрації. Coordinator підтримує кільце consistent hashing на SHA-256, у яке
+додаються лише logical shard-и. Кожен logical shard має 64 virtual nodes; для
+операцій над записами routing key має формат `tableName:key`. Записи
+спрямовуються до leader відповідного replica set. Leader записує кожну зміну
+до durable JSONL-журналу з монотонними `offset` і `version`; followers кожну
+секунду отримують із leader лише події після власного `lastAppliedOffset`.
+Стан репліки, журнал leader і offsets follower-ів лежать в окремих Docker
+volumes. Для `GET` та `HEAD` Coordinator виконує строгий кворумний read
+`R = 3`: паралельно опитує всі три репліки, повертає стан із найбільшою
+`version` і повертає `503`, якщо хоча б одна репліка не відповіла. За однакової
+версії tombstone має перевагу над значенням.
 
 Оголошений `partitionKey` у цьому milestone є metadata таблиці; для маршрутизації використовується поле `key` запису разом із назвою таблиці.
 
@@ -29,13 +49,14 @@ docker compose up --build -d
 docker compose ps
 ```
 
-Перед надсиланням запитів до записів переконайтеся, що обидва shard’и зареєстровані:
+Перед надсиланням запитів до записів переконайтеся, що всі репліки зареєстровані:
 
 ```bash
 curl --fail http://localhost:8000/shards
 ```
 
-У відповіді мають бути `shard-1` і `shard-2`. Щоб зупинити локальний стек:
+У відповіді мають бути шість `replicaId` (по одному leader і два follower для
+`shard-1` та `shard-2`). Щоб зупинити локальний стек:
 
 ```bash
 docker compose down
@@ -118,7 +139,11 @@ curl --fail "$API_URL"
 
 ### Локальна інтеграційна перевірка
 
-Запустіть стек Compose, як описано вище, переконайтеся через `GET /shards`, що зареєстровані обидва shard’и, а потім послідовно виконайте API-команди з попереднього розділу. Вони перевіряють CREATE, READ, EXISTS, DELETE і очікуваний `404` при читанні після DELETE.
+Запустіть стек Compose, як описано вище, переконайтеся через `GET /shards`, що
+зареєстровані шість реплік, а потім послідовно виконайте API-команди з
+попереднього розділу. Вони перевіряють CREATE, READ, EXISTS, DELETE і
+очікуваний `404` при читанні після DELETE. CI додатково перевіряє, що запис
+leader з'являється на follower-і.
 
 ### Перевірка в AWS
 
@@ -158,4 +183,5 @@ GitHub Actions реалізовано як CI у [`.github/workflows/ci.yml`](.g
 - [ADR-001: API Protocol and Format](docs/adr/001-api-protocol.md)
 - [ADR-002: Sharding Strategy](docs/adr/002-sharding-strategy.md)
 - [ADR-003: Partition Key Strategy](docs/adr/003-partition-key-strategy.md)
+- [ADR-004: Реплікація та довговічність даних (Milestone 3)](docs/adr/004-replication-and-durability.md)
 

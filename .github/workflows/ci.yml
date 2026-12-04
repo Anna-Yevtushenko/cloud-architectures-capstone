@@ -28,9 +28,13 @@ jobs:
           for i in $(seq 1 30); do
             RESPONSE=$(curl -fsS http://localhost:8000/shards || true)
 
-            if echo "$RESPONSE" | grep -q '"shard-1"' && \
-               echo "$RESPONSE" | grep -q '"shard-2"'; then
-              echo "Both shards registered successfully"
+            if echo "$RESPONSE" | grep -q '"shard-1-leader"' && \
+               echo "$RESPONSE" | grep -q '"shard-1-follower-1"' && \
+               echo "$RESPONSE" | grep -q '"shard-1-follower-2"' && \
+               echo "$RESPONSE" | grep -q '"shard-2-leader"' && \
+               echo "$RESPONSE" | grep -q '"shard-2-follower-1"' && \
+               echo "$RESPONSE" | grep -q '"shard-2-follower-2"'; then
+              echo "All replica sets registered successfully"
               exit 0
             fi
 
@@ -54,7 +58,25 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"key":"product_101","value":{"name":"Laptop"}}'
 
-          curl --fail http://localhost:8000/tables/products/records/product_101
+          curl --fail http://localhost:8000/tables/products/records/product_101 | \
+            grep -q '"version"'
+
+      - name: Test follower replication
+        run: |
+          set -e
+
+          for i in $(seq 1 15); do
+            if docker compose exec -T shard-1-follower-1 python -c \
+              "import urllib.request; assert b'Laptop' in urllib.request.urlopen('http://localhost:8001/tables/products/records/product_101').read()"; then
+              exit 0
+            fi
+
+            sleep 1
+          done
+
+          echo "Follower did not apply the leader event"
+          docker compose logs
+          exit 1
 
       - name: Show logs on failure
         if: failure()

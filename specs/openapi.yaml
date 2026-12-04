@@ -107,6 +107,9 @@ paths:
                     example:
                       name: Anna
                       city: Kyiv
+                  version:
+                    type: integer
+                    example: 42
         '404':
           description: Record or table not found
 
@@ -131,18 +134,25 @@ paths:
     post:
       tags: [Shards]
       summary: Register a shard
-      description: Registers a shard with the coordinator.
+      description: Registers one replica of a logical shard with the coordinator.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
-              required: [shardId, url]
+              required: [logicalShardId, replicaId, role, url]
               properties:
-                shardId:
+                logicalShardId:
                   type: string
                   example: shard-1
+                replicaId:
+                  type: string
+                  example: shard-1-leader
+                role:
+                  type: string
+                  enum: [leader, follower]
+                  example: leader
                 url:
                   type: string
                   example: http://127.0.0.1:8001
@@ -151,6 +161,52 @@ paths:
           description: Shard registered successfully
         '422':
           description: Invalid request body
+
+  /replication/events:
+    get:
+      tags: [Replication]
+      summary: Read an ordered event range from a shard leader
+      description: Internal endpoint used by followers to resume from their last applied offset.
+      parameters:
+        - name: fromOffset
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            default: 1000
+            minimum: 1
+            maximum: 10000
+      responses:
+        '200':
+          description: Ordered replication events
+        '404':
+          description: The endpoint was requested from a follower
+
+  /replication/records/{tableName}/{key}:
+    get:
+      tags: [Replication]
+      summary: Read version-aware record state from a replica
+      description: Internal endpoint for Coordinator quorum reads; it includes tombstones.
+      parameters:
+        - name: tableName
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Replica state, including value, version, deleted and lastAppliedOffset
 
   /shards:
     get:
@@ -169,10 +225,21 @@ paths:
                     items:
                       type: object
                       properties:
-                        shardId:
+                        logicalShardId:
                           type: string
-                        url:
-                          type: string
+                        replicas:
+                          type: array
+                          items:
+                            type: object
+                            properties:
+                              logicalShardId:
+                                type: string
+                              replicaId:
+                                type: string
+                              role:
+                                type: string
+                              url:
+                                type: string
 
   /shards/lookup/{key}:
     get:

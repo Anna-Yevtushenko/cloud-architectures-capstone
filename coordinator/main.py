@@ -1,16 +1,21 @@
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import Any, Literal, Optional
+
+import httpx
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
-from typing import Any
+
 from coordinator.consistent_hash import ConsistentHashRing
-import httpx
 
 app = FastAPI(title="Key-Value Store API")
 
 tables = {}
 records = {}
-shards = {}
+# replica_sets[logical_shard_id][replica_id] = {url, role, ...}
+replica_sets = {}
 hash_ring = ConsistentHashRing(virtual_nodes=64)
+REPLICATION_FACTOR = 3
 
 
 class Table(BaseModel):
@@ -23,8 +28,49 @@ class Record(BaseModel):
     value: dict[str, Any]
 
 class ShardRegistration(BaseModel):
-    shardId: str
+    logicalShardId: str
+    replicaId: str
+    role: Literal["leader", "follower"]
     url: str
+
+
+def get_leader(logical_shard_id: str) -> Optional[ShardRegistration]:
+    for replica in replica_sets.get(logical_shard_id, {}).values():
+        if replica.role == "leader":
+            return replica
+    return None
+
+
+def quorum_read(logical_shard_id: str, table_name: str, key: str) -> dict[str, Any]:
+    replicas = list(replica_sets.get(logical_shard_id, {}).values())
+    if len(replicas) != REPLICATION_FACTOR:
+        raise HTTPException(503, "Replica set is incomplete")
+
+    def read_from_replica(replica: ShardRegistration) -> dict[str, Any]:
+        response = httpx.get(
+            f"{replica.url}/replication/records/{table_name}/{key}",
+            timeout=5.0,
+        )
+        if response.status_code != 200:
+            raise httpx.HTTPStatusError(
+                "Replica read failed", request=response.request, response=response
+            )
+        return response.json()
+
+    states = []
+    with ThreadPoolExecutor(max_workers=REPLICATION_FACTOR) as executor:
+        futures = [executor.submit(read_from_replica, replica) for replica in replicas]
+        for future in as_completed(futures):
+            try:
+                states.append(future.result())
+            except (httpx.RequestError, httpx.HTTPStatusError):
+                # A strict R=3 quorum must not return a value from fewer replicas.
+                raise HTTPException(503, "Quorum read failed: replica unavailable")
+
+    return max(
+        states,
+        key=lambda state: (int(state["version"]), bool(state["deleted"])),
+    )
 
 
 @app.post("/tables", status_code=201, tags=["Tables"])
@@ -48,16 +94,18 @@ def create_record(tableName: str, record: Record):
         raise HTTPException(404, "Table not found")
 
     routing_key = f"{tableName}:{record.key}"
-    shard_id = hash_ring.get_node(routing_key)
+    logical_shard_id = hash_ring.get_node(routing_key)
 
-    if shard_id is None:
+    if logical_shard_id is None:
         raise HTTPException(503, "No shards registered")
 
-    shard_url = shards[shard_id]
+    leader = get_leader(logical_shard_id)
+    if leader is None:
+        raise HTTPException(503, "Shard leader unavailable")
 
     try:
         response = httpx.post(
-            f"{shard_url}/tables/{tableName}/records",
+            f"{leader.url}/tables/{tableName}/records",
             json=record.model_dump(),
             timeout=5.0
         )
@@ -72,7 +120,8 @@ def create_record(tableName: str, record: Record):
 
     return {
         "message": "Record created",
-        "shardId": shard_id
+        "shardId": logical_shard_id,
+        "replicaId": leader.replicaId,
     }
 
 
@@ -84,28 +133,20 @@ def read_record(tableName: str, key: str):
         raise HTTPException(404, "Table not found")
 
     routing_key = f"{tableName}:{key}"
-    shard_id = hash_ring.get_node(routing_key)
+    logical_shard_id = hash_ring.get_node(routing_key)
 
-    if shard_id is None:
+    if logical_shard_id is None:
         raise HTTPException(503, "No shards registered")
 
-    shard_url = shards[shard_id]
-
-    try:
-        response = httpx.get(
-            f"{shard_url}/tables/{tableName}/records/{key}",
-            timeout=5.0
-        )
-    except httpx.RequestError:
-        raise HTTPException(503, "Shard unavailable")
-
-    if response.status_code == 404:
+    newest_state = quorum_read(logical_shard_id, tableName, key)
+    if newest_state["deleted"]:
         raise HTTPException(404, "Record not found")
 
-    if response.status_code != 200:
-        raise HTTPException(502, "Shard read failed")
-
-    return response.json()
+    return {
+        "key": key,
+        "value": newest_state["value"],
+        "version": newest_state["version"],
+    }
 
 
 
@@ -116,26 +157,14 @@ def record_exists(tableName: str, key: str):
         raise HTTPException(404, "Table not found")
 
     routing_key = f"{tableName}:{key}"
-    shard_id = hash_ring.get_node(routing_key)
+    logical_shard_id = hash_ring.get_node(routing_key)
 
-    if shard_id is None:
+    if logical_shard_id is None:
         raise HTTPException(503, "No shards registered")
 
-    shard_url = shards[shard_id]
-
-    try:
-        response = httpx.head(
-            f"{shard_url}/tables/{tableName}/records/{key}",
-            timeout=5.0
-        )
-    except httpx.RequestError:
-        raise HTTPException(503, "Shard unavailable")
-
-    if response.status_code == 404:
+    newest_state = quorum_read(logical_shard_id, tableName, key)
+    if newest_state["deleted"]:
         raise HTTPException(404, "Record not found")
-
-    if response.status_code != 200:
-        raise HTTPException(502, "Shard request failed")
 
     return Response(status_code=200)
 
@@ -152,16 +181,18 @@ def delete_record(tableName: str, key: str):
         raise HTTPException(404, "Table not found")
 
     routing_key = f"{tableName}:{key}"
-    shard_id = hash_ring.get_node(routing_key)
+    logical_shard_id = hash_ring.get_node(routing_key)
 
-    if shard_id is None:
+    if logical_shard_id is None:
         raise HTTPException(503, "No shards registered")
 
-    shard_url = shards[shard_id]
+    leader = get_leader(logical_shard_id)
+    if leader is None:
+        raise HTTPException(503, "Shard leader unavailable")
 
     try:
         response = httpx.delete(
-            f"{shard_url}/tables/{tableName}/records/{key}",
+            f"{leader.url}/tables/{tableName}/records/{key}",
             timeout=5.0
         )
     except httpx.RequestError:
@@ -180,15 +211,24 @@ def delete_record(tableName: str, key: str):
 
 @app.post("/shards/register", status_code=201, tags=["Shards"])
 def register_shard(shard: ShardRegistration):
-    if shard.shardId in shards:
-        raise HTTPException(409, "Shard already registered")
+    replica_set = replica_sets.setdefault(shard.logicalShardId, {})
+    existing_leader = get_leader(shard.logicalShardId)
 
-    shards[shard.shardId] = shard.url
-    hash_ring.add_node(shard.shardId)
+    if (
+        shard.role == "leader"
+        and existing_leader is not None
+        and existing_leader.replicaId != shard.replicaId
+    ):
+        raise HTTPException(409, "Logical shard already has a different leader")
+
+    replica_set[shard.replicaId] = shard
+    hash_ring.add_node(shard.logicalShardId)
 
     return {
-        "message": "Shard registered",
-        "shardId": shard.shardId,
+        "message": "Replica registered",
+        "logicalShardId": shard.logicalShardId,
+        "replicaId": shard.replicaId,
+        "role": shard.role,
         "url": shard.url
     }
 
@@ -197,22 +237,33 @@ def register_shard(shard: ShardRegistration):
 def list_shards():
     return {
         "shards": [
-            {"shardId": shard_id, "url": url}
-            for shard_id, url in shards.items()
+            {
+                "logicalShardId": logical_shard_id,
+                "replicas": [replica.model_dump() for replica in replicas.values()],
+            }
+            for logical_shard_id, replicas in replica_sets.items()
         ]
     }
 
 
 @app.get("/shards/lookup/{key}", tags=["Shards"])
 def lookup_shard(key: str):
-    shard_id = hash_ring.get_node(key)
+    logical_shard_id = hash_ring.get_node(key)
 
-    if shard_id is None:
+    if logical_shard_id is None:
         raise HTTPException(503, "No shards registered")
+
+    leader = get_leader(logical_shard_id)
+    if leader is None:
+        raise HTTPException(503, "Shard leader unavailable")
 
     return {
         "key": key,
-        "shardId": shard_id,
-        "url": shards[shard_id]
+        "shardId": logical_shard_id,
+        "leader": leader.model_dump(),
+        "replicas": [
+            replica.model_dump()
+            for replica in replica_sets[logical_shard_id].values()
+        ],
     }
 
